@@ -435,10 +435,14 @@ class Scheduler::Impl {
         return {AdmissionDecision::Defer, "deadline_infeasible"};
       }
     }
-    if (global_admitted_ >= a.max_global_admitted) {
+    // The backpressure policy may stop admission before the limit is reached.
+    const BackpressurePolicy& bp = cfg_.backpressure;
+    if (global_admitted_ >= a.max_global_admitted ||
+        static_cast<double>(global_admitted_) >= a.max_global_admitted * bp.admission_saturation_fraction) {
       return {AdmissionDecision::Defer, "global_admission_saturated"};
     }
-    if (global_queued_ >= a.max_global_queued) {
+    if (global_queued_ >= a.max_global_queued ||
+        static_cast<double>(global_queued_) >= a.max_global_queued * bp.queue_saturation_fraction) {
       return {AdmissionDecision::Defer, "global_queue_saturated"};
     }
     if (a.max_global_token_budget > 0 &&

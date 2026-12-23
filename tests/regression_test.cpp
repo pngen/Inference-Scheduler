@@ -94,6 +94,28 @@ void s_backpressure_is_reported() {
   REQUIRE(event && s.stats().backpressure_events == 1, "a deferred request is reported as backpressure");
 }
 
+void s_saturation_fractions_hold() {
+  const auto admitted = [](const SchedulerConfig& cfg, std::string& reason) {
+    Scheduler s(cfg, sim_clock());
+    int n = 0;
+    for (std::uint64_t i = 1; i <= 10; ++i) {
+      const auto r = s.submit(spec(), RequestId(i));
+      if (r.ok() && r.value().decision == AdmissionDecision::Admit) ++n;
+      else if (r.ok()) reason = r.value().reason_code;
+    }
+    return n;
+  };
+  std::string reason;
+  auto cfg = config();
+  cfg.admission.max_global_admitted = 10;
+  cfg.backpressure.admission_saturation_fraction = 0.5;
+  REQUIRE(admitted(cfg, reason) == 5 && reason == "global_admission_saturated", "admission stops at its fraction");
+  cfg = config();
+  cfg.admission.max_global_queued = 10;
+  cfg.backpressure.queue_saturation_fraction = 0.3;
+  REQUIRE(admitted(cfg, reason) == 3 && reason == "global_queue_saturated", "the queue stops at its fraction");
+}
+
 void s_advertised_worker_limits_hold() {
   Scheduler s(config(16), sim_clock());
   WorkerRegistration w = worker();
@@ -322,6 +344,7 @@ const Scenario k_scenarios[] = {
     {"earliest_deadline_first", s_earliest_deadline_first},
     {"delays_and_fairness_are_reported", s_delays_and_fairness_are_reported},
     {"backpressure_is_reported", s_backpressure_is_reported},
+    {"saturation_fractions_hold", s_saturation_fractions_hold},
     {"advertised_worker_limits_hold", s_advertised_worker_limits_hold},
     {"a_start_without_capacity_is_not_zero", s_a_start_without_capacity_is_not_zero},
     {"a_state_file_keeps_the_work", s_a_state_file_keeps_the_work},

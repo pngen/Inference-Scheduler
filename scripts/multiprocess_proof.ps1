@@ -11,15 +11,15 @@ Remove-Item (Join-Path $scr 'resume_id.txt'),(Join-Path $scr 'proceed.flag') -Er
 
 Write-Host "extended multiprocess proof: port=$Port build=$build"
 Write-Host 'starting coordinator...'
-$cp = Start-Process -FilePath $coord -ArgumentList @('127.0.0.1',$Port,'2') -PassThru -RedirectStandardOutput (Join-Path $scr 'coord.log') -RedirectStandardError (Join-Path $scr 'coord.err')
+$cp = Start-Process -FilePath $coord -ArgumentList @('127.0.0.1',$Port,'2') -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $scr 'coord.log') -RedirectStandardError (Join-Path $scr 'coord.err')
 Start-Sleep -Milliseconds 700
 # worker1a: boot 1001, models 10,30 ; worker2: boot 2002, models 20
-$w1a = Start-Process -FilePath $worker -ArgumentList @('127.0.0.1',$Port,'11','1001','8','cpu','10,30,40') -PassThru -RedirectStandardOutput (Join-Path $scr 'w1a.log') -RedirectStandardError (Join-Path $scr 'w1a.err')
-$w2 = Start-Process -FilePath $worker -ArgumentList @('127.0.0.1',$Port,'22','2002','8','cpu','20') -PassThru -RedirectStandardOutput (Join-Path $scr 'w2.log') -RedirectStandardError (Join-Path $scr 'w2.err')
+$w1a = Start-Process -FilePath $worker -ArgumentList @('127.0.0.1',$Port,'11','1001','8','cpu','10,30,40') -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $scr 'w1a.log') -RedirectStandardError (Join-Path $scr 'w1a.err')
+$w2 = Start-Process -FilePath $worker -ArgumentList @('127.0.0.1',$Port,'22','2002','8','cpu','20') -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $scr 'w2.log') -RedirectStandardError (Join-Path $scr 'w2.err')
 Start-Sleep -Milliseconds 1200
 
 Write-Host 'starting client (phase A + wait + phase B)...'
-$cl = Start-Process -FilePath $client -ArgumentList @('127.0.0.1',$Port,'extended',$scr) -PassThru -RedirectStandardOutput (Join-Path $scr 'client.log') -RedirectStandardError (Join-Path $scr 'client.err')
+$cl = Start-Process -FilePath $client -ArgumentList @('127.0.0.1',$Port,'extended',$scr) -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $scr 'client.log') -RedirectStandardError (Join-Path $scr 'client.err')
 
 # wait for PHASE_A_DONE
 $phaseDone = $false
@@ -38,12 +38,12 @@ Write-Host 'terminating worker1a (boot 1001) as a real process...'
 Stop-Process -Id $w1a.Id -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 600
 Write-Host 'starting restarted worker1b (boot 9999, new identity)...'
-$w1b = Start-Process -FilePath $worker -ArgumentList @('127.0.0.1',$Port,'11','9999','8','cpu','10,30,40') -PassThru -RedirectStandardOutput (Join-Path $scr 'w1b.log') -RedirectStandardError (Join-Path $scr 'w1b.err')
+$w1b = Start-Process -FilePath $worker -ArgumentList @('127.0.0.1',$Port,'11','9999','8','cpu','10,30,40') -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $scr 'w1b.log') -RedirectStandardError (Join-Path $scr 'w1b.err')
 Start-Sleep -Milliseconds 1400
 Set-Content -Path (Join-Path $scr 'proceed.flag') -Value 'go'
 
 Write-Host 'waiting for client to finish...'
-Wait-Process -Id $cl.Id
+$cl.WaitForExit()   # Wait-Process fails when the client ends in the moment of the call
 $out = ''
 if (Test-Path (Join-Path $scr 'client.log')) { $out = Get-Content (Join-Path $scr 'client.log') -Raw }
 Write-Host '--- client output ---'

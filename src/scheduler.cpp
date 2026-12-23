@@ -245,7 +245,8 @@ class Scheduler::Impl {
   std::shared_ptr<Clock> clock_;
   std::uint64_t epoch_value_ = 1;
   IdFactory id_factory_;
-  double virtual_time_ = 0.0;
+  double virtual_time_ = 0.0;  // where a flow that gets work again starts
+  double last_finish_ = 0.0;   // the furthest any flow has got
 
   mutable std::mutex mu_;
   std::unordered_map<RequestId, RequestRecord> requests_;
@@ -557,7 +558,10 @@ class Scheduler::Impl {
     double v = f.virtual_finish;
     if (cfg_.scheduling.deadline_boost_enabled) {
       std::int64_t slack = r.spec.deadline.valid() ? r.spec.deadline.remaining(now).count() : -1;
-      if (slack >= 0 && slack <= cfg_.scheduling.deadline_boost_threshold_ms) v = v / cfg_.scheduling.deadline_boost_max;
+      // The finish grows for as long as the scheduler runs. The lead is bounded, as
+      // a mere fraction of the finish would let urgent work starve the rest.
+      const double lead = cfg_.fairness.starvation_guard_factor * std::max(1.0, r.spec.demand.cost_units) / (f.weight > 0.0 ? f.weight : 1.0);
+      if (slack >= 0 && slack <= cfg_.scheduling.deadline_boost_threshold_ms) v = std::max(v / cfg_.scheduling.deadline_boost_max, v - lead);
     }
     return v;
   }
@@ -597,9 +601,19 @@ class Scheduler::Impl {
     Flow& f = flows_[k];
     const double w = f.weight > 0.0 ? f.weight : 1.0;
     f.virtual_finish += cost / w;
-    virtual_time_ = std::max(virtual_time_, f.virtual_finish);
+    last_finish_ = std::max(last_finish_, f.virtual_finish);
     TenantRecord& t = tenant_of(spec.tenant);
     t.services_consumed = sat_add(t.services_consumed, ceil_cost(cost));
+  }
+  // Virtual time follows the flow that is furthest behind among those with work,
+  // from the head just dispatched on: the heads before it have no worker now. If it
+  // followed the one furthest ahead, a flow that joins would wait until all the
+  // others had caught up with that one.
+  void advance_virtual_time(const std::vector<RequestId>& heads, std::size_t dispatched) {
+    if (queued_.empty()) { virtual_time_ = last_finish_; return; }
+    double behind = last_finish_;
+    for (std::size_t i = dispatched; i < heads.size(); ++i) behind = std::min(behind, flows_[flow_key(requests_[heads[i]].spec)].virtual_finish);
+    virtual_time_ = std::max(virtual_time_, behind);
   }
   std::vector<RequestId> form_batch(RequestId seed, ClockTime now) {
     std::vector<RequestId> result;
@@ -843,7 +857,13 @@ class Scheduler::Impl {
     std::lock_guard<std::mutex> g(mu_);
     const ClockTime now = clock_->now();
     expire_scan(now);
-    return plan_dispatch_locked(request, explain, now);
+    Result<DispatchOutcome> r = plan_dispatch_locked(request, explain, now);
+    if (r.ok() && r.value().decision == DispatchDecision::Dispatch) {
+      std::vector<RequestId> heads = runnable_heads(now);
+      heads.push_back(request);
+      advance_virtual_time(heads, 0);
+    }
+    return r;
   }
   Result<DispatchOutcome> plan_dispatch_locked(RequestId request, bool explain, ClockTime now) {
     auto it = requests_.find(request);
@@ -919,9 +939,10 @@ class Scheduler::Impl {
     // right now does not hold up the flows behind it.
     Result<DispatchOutcome> first;
     bool have_first = false;
-    for (const RequestId seed : heads) {
-      Result<DispatchOutcome> r = plan_dispatch_locked(seed, explain, now);
-      if (!r.ok() || r.value().decision == DispatchDecision::Dispatch) return r;
+    for (std::size_t i = 0; i < heads.size(); ++i) {
+      Result<DispatchOutcome> r = plan_dispatch_locked(heads[i], explain, now);
+      if (!r.ok()) return r;
+      if (r.value().decision == DispatchDecision::Dispatch) { advance_virtual_time(heads, i); return r; }
       if (!have_first) { first = std::move(r); have_first = true; }
     }
     return first;
@@ -969,8 +990,8 @@ class Scheduler::Impl {
     auto it = requests_.find(r.request_id); if (it == requests_.end()) { out.acceptance = CompletionAcceptance::Invalid; out.reason_code = "unknown_request"; return Result<CompletionOutcome>::ok(std::move(out)); }
     RequestRecord& rec = it->second;
     if (rec.current_attempt != r.attempt_id || rec.generation != r.generation) { out.acceptance = CompletionAcceptance::StaleAttempt; out.reason_code = "stale_attempt"; stats_.stale_rejected += 1; return Result<CompletionOutcome>::ok(std::move(out)); }
-    if (is_terminal(rec.state)) { out.acceptance = CompletionAcceptance::Duplicate; out.reason_code = "duplicate_completion"; return Result<CompletionOutcome>::ok(std::move(out)); }
     if (rec.cancellation_committed) { out.acceptance = CompletionAcceptance::CancelledOutcome; out.reason_code = "cancelled"; return Result<CompletionOutcome>::ok(std::move(out)); }
+    if (is_terminal(rec.state)) { out.acceptance = CompletionAcceptance::Duplicate; out.reason_code = "duplicate_completion"; return Result<CompletionOutcome>::ok(std::move(out)); }
     // An attempt can only be reported on once it has been handed to a worker,
     // and only by the worker it was handed to.
     if (rec.state != RequestState::Reserved && rec.state != RequestState::Dispatched && rec.state != RequestState::Running) { out.acceptance = CompletionAcceptance::Invalid; out.reason_code = "attempt_not_dispatched"; return Result<CompletionOutcome>::ok(std::move(out)); }
@@ -1184,10 +1205,18 @@ class Scheduler::Impl {
     ex.ordering_factors.push_back("phase=" + std::string(name_of(rec.spec.phase)));
     ex.ordering_factors.push_back("kept_at_deadline=" + std::to_string(1));
     const double cost = std::max(1.0, rec.spec.demand.cost_units);
-    for (const auto& [wk, wr] : workers_) { ex.candidates.push_back(score_worker(wr, rec.spec, cost, now)); }
-    auto sel = select_worker({id}, cost, now);
-    ex.selected_worker = sel.first;
-    for (const auto& sc : sel.second) if (sc.worker == sel.first && sc.eligible) ex.notes.push_back("selected worker " + sel.first.str());
+    // Work that was handed out has its worker. It is not ranked anew, and the
+    // units its own batch holds do not count against that worker.
+    const bool handed_out = rec.state == RequestState::Reserved || rec.state == RequestState::Dispatched || rec.state == RequestState::Running;
+    for (const auto& [wk, wr] : workers_) {
+      WorkerRecord seen = wr;
+      const auto own = wr.batch_units.find(rec.batch_id);
+      if (own != wr.batch_units.end()) (wr.started_batches.count(rec.batch_id) > 0 ? seen.running_units : seen.reserved_units) -= own->second;
+      ex.candidates.push_back(score_worker(seen, rec.spec, cost, now));
+    }
+    if (handed_out && !rec.history.empty()) { ex.selected_worker = rec.history.back().worker; ex.batch_id = rec.batch_id; }
+    else ex.selected_worker = select_worker({id}, cost, now).first;
+    if (ex.selected_worker.valid()) ex.notes.push_back("selected worker " + ex.selected_worker.str());
     return ex;
   }
   Result<void> do_begin_drain(std::string reason) {
@@ -1257,7 +1286,7 @@ class Scheduler::Impl {
   }
   std::string serialize_locked() const {
     BinWriter w;
-    w.u32(0x49534348u); w.u32(2u);
+    w.u32(0x49534348u); w.u32(3u);
     w.u64(epoch_value_);
     w.i64(global_admitted_); w.i64(global_queued_); w.i64(global_reserved_units_); w.i64(global_running_units_); w.i64(global_tokens_);
     w.u64(stats_.requests_submitted); w.u64(stats_.requests_admitted); w.u64(stats_.requests_completed); w.u64(stats_.requests_cancelled); w.u64(stats_.requests_failed); w.u64(stats_.requests_expired); w.u64(stats_.attempts_created); w.u64(stats_.dispatches); w.u64(stats_.retries);
@@ -1291,6 +1320,9 @@ class Scheduler::Impl {
       w.i32(wr.registration.capability.batch.max_batch_size); w.i32(wr.registration.capability.batch.max_tokens);
       w.dbl(wr.registration.capability.model_warmth); w.dbl(wr.registration.capability.state_warmth);
     }
+    w.dbl(virtual_time_); w.dbl(last_finish_);
+    w.u64(flows_.size());
+    for (const auto& [k, f] : flows_) { w.id(k.tenant); w.i32(k.latency); w.i32(k.phase); w.i32(k.priority); w.dbl(f.virtual_finish); }
     return w.buf;
   }
   Result<void> deserialize_locked(std::string_view data) {
@@ -1298,8 +1330,9 @@ class Scheduler::Impl {
     BinReader r; r.s = data;
     std::uint32_t magic = r.u32(); std::uint32_t ver = r.u32();
     if (!r.ok || magic != 0x49534348u) return corrupt("bad magic");
-    if (ver != 1u && ver != 2u) return corrupt("bad format version");
+    if (ver < 1u || ver > 3u) return corrupt("bad format version");
     const bool full = ver >= 2u;  // format 1 left out payload, locality, warmth and worker batch limits
+    const bool fair = ver >= 3u;  // formats 1 and 2 left out how far each flow has got
     // Everything is read and checked into staged containers first: a payload
     // that turns out to be bad leaves the live scheduler exactly as it was.
     std::unordered_map<RequestId, RequestRecord> requests;
@@ -1353,7 +1386,7 @@ class Scheduler::Impl {
       const RequestId rid = rec.request_id;
       if (!requests.insert({rid, std::move(rec)}).second) return corrupt("duplicate request id");
     }
-    std::uint64_t nten = r.u64(); if (!r.ok || nten > 100000u) return corrupt("bad tenant count");
+    std::uint64_t nten = r.u64(); if (!r.fits(nten, 44)) return corrupt("bad tenant count");
     for (std::uint64_t i = 0; i < nten; ++i) {
       TenantRecord t; t.tenant = r.id<TenantIdTag>(); t.weight = r.dbl(); (void)r.i32(); (void)r.i32(); (void)r.i32(); t.services_consumed = r.i64(); t.service_debt = r.i64();
       if (!r.ok) return corrupt("tenant record corrupted");
@@ -1382,11 +1415,24 @@ class Scheduler::Impl {
       const WorkerId wid = wr.registration.worker;
       if (!workers.insert({wid, std::move(wr)}).second) return corrupt("duplicate worker id");
     }
+    double virtual_time = 0.0, last_finish = 0.0;
+    std::unordered_map<FlowKey, Flow, FlowHasher> flows;
+    if (fair) {
+      virtual_time = r.dbl(); last_finish = r.dbl();
+      std::uint64_t nflow = r.u64(); if (!r.fits(nflow, 28)) return corrupt("bad flow count");
+      for (std::uint64_t i = 0; i < nflow; ++i) {
+        FlowKey k; k.tenant = r.id<TenantIdTag>(); k.latency = r.i32(); k.phase = r.i32(); k.priority = r.i32();
+        const double finish = r.dbl();
+        if (!enum_in_range(k.latency, LatencyClass::Interactive) || !enum_in_range(k.phase, RequestPhase::Decode) || !enum_in_range(k.priority, PriorityClass::Critical) || !(finish >= 0.0)) return corrupt("flow record has an impossible value");
+        flows[k].virtual_finish = finish;
+      }
+      if (!(virtual_time >= 0.0) || !(last_finish >= 0.0)) return corrupt("impossible virtual time");
+    }
     if (!r.ok || r.off != data.size()) return corrupt("trailing corruption at end of payload");
 
     // The payload is sound: it replaces the live state.
     requests_.swap(requests); tenants_.swap(tenants); workers_.swap(workers);
-    flows_.clear(); compat_.clear(); active_flows_.clear(); queued_.clear(); terminal_.clear();
+    flows_.swap(flows); virtual_time_ = virtual_time; last_finish_ = last_finish; compat_.clear(); active_flows_.clear(); queued_.clear(); terminal_.clear();
     epoch_value_ = epoch;
     stats_.requests_submitted = st[0]; stats_.requests_admitted = st[1]; stats_.requests_completed = st[2]; stats_.requests_cancelled = st[3]; stats_.requests_failed = st[4]; stats_.requests_expired = st[5]; stats_.attempts_created = st[6]; stats_.dispatches = st[7]; stats_.retries = st[8];
     global_admitted_ = 0; global_queued_ = 0; global_reserved_units_ = 0; global_running_units_ = 0; global_tokens_ = 0; active_tenants_ = 0;
@@ -1408,6 +1454,10 @@ class Scheduler::Impl {
         AttemptRecord a; a.attempt_id = rec.current_attempt; a.generation = rec.generation; a.state = AttemptState::Created; a.created_at = now;
         rec.history.push_back(a);
         stats_.attempts_created += 1; stats_.retries += 1;
+      } else if (!rec.history.empty()) {
+        // It may have been handed out after the state was written. The attempt goes
+        // on under a new generation, so a report on that execution is stale.
+        rec.generation = id_factory_.next<GenerationTag>(); rec.history.back().generation = rec.generation;
       }
       rec.in_batch = false; rec.batch_id = BatchId(); rec.counted_running = false;
       hold_admission(rec.spec);

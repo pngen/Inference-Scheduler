@@ -186,7 +186,7 @@ struct FairnessPolicy {
   std::vector<TenantWeight> tenant_weights;
   double default_weight = 1.0;
   int64_t quantum = 1;              // service units per round
-  double starvation_guard_factor = 4.0;  // max virtual-runtime lead for a flow
+  double starvation_guard_factor = 4.0;  // max virtual-runtime lead of urgent work, in requests of its size
   bool enabled = true;
 };
 

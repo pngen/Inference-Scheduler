@@ -105,7 +105,7 @@ bool LocalDriver::dispatch_one(std::size_t& bcount) {
     comp.duration_us = res.duration_us;
     comp.error_message = res.error_message;
     auto co = sched_.complete_attempt(comp);
-    if (co.ok() && co.value().acceptance == CompletionAcceptance::Accepted) {
+    if (co.ok() && co.value().acceptance == CompletionAcceptance::Accepted && res.status == CompletionStatus::Succeeded) {
       ++requests_completed_;
     }
   }

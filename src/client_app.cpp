@@ -24,7 +24,7 @@ Json send_wait(const std::shared_ptr<FramedConnection>& c, const Json& req) {
 
 int run_extended(const std::shared_ptr<FramedConnection>& conn, const std::string& scratch) {
   int fail = 0;
-  for (int i = 0; i < 200; ++i) { Json r = Json::object(); r["op"] = Json::string("ready"); Json ack = send_wait(conn, r); if (ack.is_obj() && ack.getnum("workers", 0) >= 2.0) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  for (int i = 0; i < 2400; ++i) { Json r = Json::object(); r["op"] = Json::string("ready"); Json ack = send_wait(conn, r); if (ack.is_obj() && ack.getnum("workers", 0) >= 2.0) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
   auto submit = [&](const RequestSpec& spec, std::uint64_t& out) -> int { Json j = spec_to_json(spec); j["op"] = Json::string("submit"); Json ack = send_wait(conn, j); out = num_u64(ack, "request_id", 0); return static_cast<int>(ack.getnum("decision", 2)); };
   RequestSpec m10; m10.tenant = TenantId(1); m10.model = ModelIdentity(10); m10.revision = ModelRevision(1); m10.phase = RequestPhase::Prefill; m10.latency_class = LatencyClass::Standard; m10.tokens.input = 32; m10.tokens.output = 16; m10.demand.cost_units = 1.0; m10.model_name = "model-a";
   RequestSpec m20; m20.tenant = TenantId(2); m20.model = ModelIdentity(20); m20.revision = ModelRevision(1); m20.phase = RequestPhase::Decode; m20.latency_class = LatencyClass::Interactive; m20.tokens.input = 8; m20.tokens.output = 64; m20.demand.cost_units = 1.0; m20.model_name = "model-b";
@@ -44,7 +44,7 @@ int run_extended(const std::shared_ptr<FramedConnection>& conn, const std::strin
   { std::ofstream f(scratch + "/resume_id.txt"); f << S_id; }
   std::printf("PHASE_A_DONE resume_id=%llu\n", (unsigned long long)S_id); std::fflush(stdout);
   for (int i = 0; i < 600; ++i) { std::ifstream f(scratch + "/proceed.flag"); if (f.good()) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
-  for (int i = 0; i < 200; ++i) { Json r = Json::object(); r["op"] = Json::string("ready"); Json ack = send_wait(conn, r); if (ack.is_obj() && ack.getnum("workers", 0) >= 2.0) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  for (int i = 0; i < 2400; ++i) { Json r = Json::object(); r["op"] = Json::string("ready"); Json ack = send_wait(conn, r); if (ack.is_obj() && ack.getnum("workers", 0) >= 2.0) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
   Json ri = Json::object(); ri["op"] = Json::string("request_info"); ri["request_id"] = id_json(S_id); Json riAck = send_wait(conn, ri);
   std::uint64_t S_attempt = riAck.is_obj() ? num_u64(riAck, "attempt", 0) : 0;
   std::uint64_t S_gen = riAck.is_obj() ? num_u64(riAck, "generation", 0) : 0;

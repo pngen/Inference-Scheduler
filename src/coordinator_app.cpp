@@ -96,7 +96,7 @@ void worker_thread(std::shared_ptr<WorkerSlot> slot) {
           c.request_id = RequestId(num_u64(rj, "req"));
           c.attempt_id = AttemptId(num_u64(rj, "attempt"));
           c.generation = Generation(num_u64(rj, "gen"));
-          c.status = static_cast<CompletionStatus>(static_cast<int>(rj.getnum("status", 0)));
+          c.status = static_cast<CompletionStatus>(static_cast<int>(rj.getnum("status", -1)));  // a result without one is not a success
           c.failure_class = static_cast<FailureClass>(static_cast<int>(rj.getnum("failure", 8)));
           c.output_tokens_produced = static_cast<std::int64_t>(rj.getnum("out", 0));
           c.work_units = static_cast<std::int64_t>(rj.getnum("work", 0));
@@ -160,13 +160,24 @@ void handle_one(const Json& req, const std::shared_ptr<FramedConnection>& conn) 
     Json runm = Json::object(); runm["op"] = Json::string("run"); runm["batch_id"] = id_json(o.batch_id.value()); Json members = Json::array();
     for (auto mid : o.batch_members) {
       auto snap = g_ctx->sched.request_snapshot(mid); auto spr = g_ctx->sched.request_spec(mid);
-      if (snap.ok()) handed[mid] = snap.value().attempt_id;
+      // The wait for the worker's turn may have been long. A member that was
+      // cancelled or taken back meanwhile is not run, nor one past its deadline.
+      if (!snap.ok() || snap.value().state != RequestState::Reserved || snap.value().worker_id != o.worker_id) continue;
+      if (snap.value().deadline.expired(g_ctx->sched.clock()->now())) {
+        CompletionReport late;
+        late.epoch = g_ctx->sched.epoch(); late.worker = slot->worker; late.boot_id = slot->boot; late.request_id = mid; late.attempt_id = snap.value().attempt_id; late.generation = snap.value().generation;
+        late.status = CompletionStatus::Expired;
+        g_ctx->sched.complete_attempt(late);
+        continue;
+      }
+      handed[mid] = snap.value().attempt_id;
       Json mj = Json::object(); mj["req"] = id_json(mid.value()); mj["attempt"] = id_json(snap.ok() ? snap.value().attempt_id.value() : 0); mj["gen"] = id_json(snap.ok() ? snap.value().generation.value() : 0);
       mj["phase"] = Json::number(static_cast<int>(snap.ok() ? snap.value().phase : RequestPhase::Prefill)); mj["model"] = id_json(snap.ok() ? snap.value().model.value() : 0); mj["rev"] = id_json(snap.ok() ? snap.value().revision.value() : 0);
       mj["adapter"] = id_json(spr.ok() ? spr.value().adapter.value() : 0); mj["tin"] = Json::number(static_cast<double>(spr.ok() ? spr.value().tokens.input : 0)); mj["tout"] = Json::number(static_cast<double>(spr.ok() ? spr.value().tokens.output : 0));
       mj["cost"] = Json::number(spr.ok() ? spr.value().demand.cost_units : 1.0); mj["payload"] = Json::string(spr.ok() ? spr.value().payload : "");
       members.arr.push_back(mj);
     }
+    if (members.arr.empty()) { ack["decision"] = Json::number(static_cast<int>(DispatchDecision::Hold)); ack["reason"] = Json::string("not_runnable"); ack["members"] = Json::array(); send_json(conn, ack); return; }
     runm["members"] = members;
     const bool sent = send_json(slot->conn, runm);
     Json done; bool answered = false;
@@ -193,7 +204,7 @@ void handle_one(const Json& req, const std::shared_ptr<FramedConnection>& conn) 
     c.request_id = RequestId(num_u64(req, "request"));
     c.attempt_id = AttemptId(num_u64(req, "attempt"));
     c.generation = Generation(num_u64(req, "generation"));
-    c.status = static_cast<CompletionStatus>(static_cast<int>(req.getnum("status", 0)));
+    c.status = static_cast<CompletionStatus>(static_cast<int>(req.getnum("status", -1)));
     c.worker_snapshot.available_capacity_units = static_cast<int>(req.getnum("units", 0));
     c.worker_snapshot.total_capacity_units = static_cast<int>(req.getnum("units", 0));
     auto co = g_ctx->sched.complete_attempt(c);

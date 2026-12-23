@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -61,6 +62,7 @@ std::vector<WorkResult> CudaExecutor::run(const std::vector<WorkRequest>& batch)
     r.output_tokens_produced = w.tokens.output;
     r.work_units = w.cost_units;
     if (!init_ok_) { r.status = CompletionStatus::Failed; r.failure_class = FailureClass::RetryableWorker; r.error_message = "cuda unavailable: " + init_error_; out.push_back(r); continue; }
+    const auto begin = std::chrono::steady_clock::now();
     // Bounded element count scaled by cost/tokens.
     std::size_t n = 1024u + static_cast<std::size_t>(w.tokens.input + w.tokens.output) * 64u;
     if (n > k_max_elems) n = k_max_elems;
@@ -71,8 +73,7 @@ std::vector<WorkResult> CudaExecutor::run(const std::vector<WorkRequest>& batch)
     float* d = nullptr;
     if (!h_in || !h_out || cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) { r.status = CompletionStatus::Failed; r.failure_class = FailureClass::RetryableWorker; r.error_message = "cuda alloc failed"; out.push_back(r); std::free(h_in); std::free(h_out); if (d) cudaFree(d); continue; }
     for (std::size_t i = 0; i < n; ++i) { h_in[i] = static_cast<float>(i & 0xFF); h_out[i] = 0.0f; }
-    cudaMemcpy(d, h_in, n * sizeof(float), cudaMemcpyHostToDevice);
-    cudaError_t e1 = cudaSuccess;
+    cudaError_t e1 = cudaMemcpy(d, h_in, n * sizeof(float), cudaMemcpyHostToDevice);
     const int threads = 256;
     const int blocks = (ni + threads - 1) / threads;
     if (w.phase == RequestPhase::Decode) {
@@ -81,14 +82,19 @@ std::vector<WorkResult> CudaExecutor::run(const std::vector<WorkRequest>& batch)
     } else {
       prefill_kernel<<<blocks, threads>>>(d, ni);
     }
-    e1 = cudaDeviceSynchronize();
+    if (e1 == cudaSuccess) e1 = cudaDeviceSynchronize();
     if (e1 == cudaSuccess) e1 = cudaMemcpy(h_out, d, n * sizeof(float), cudaMemcpyDeviceToHost);
     if (e1 != cudaSuccess) { r.status = CompletionStatus::Failed; r.failure_class = FailureClass::RetryableWorker; r.error_message = "cuda kernel failed: " + std::string(cudaGetErrorString(e1)); }
     else {
-      double acc = 0.0;
-      for (std::size_t i = 0; i < n; ++i) acc += h_out[i];
-      r.status = CompletionStatus::Succeeded;
-      r.duration_us = static_cast<std::int64_t>(acc);
+      // The host works out what the kernels had to produce.
+      bool same = true;
+      for (std::size_t i = 0; i < n && same; ++i) {
+        const float expected = w.phase == RequestPhase::Decode ? h_in[i] + 8.0f : h_in[i] * 1.0001f + 0.5f;
+        same = std::fabs(h_out[i] - expected) <= 1e-3f;
+      }
+      if (same) { r.status = CompletionStatus::Succeeded; }
+      else { r.status = CompletionStatus::Failed; r.failure_class = FailureClass::RetryableWorker; r.error_message = "cuda result does not match the host check"; }
+      r.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
     }
     cudaFree(d); std::free(h_in); std::free(h_out);
     out.push_back(r);

@@ -1,5 +1,6 @@
 #include "persistence.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -81,10 +82,16 @@ Result<void> write_persistence_file(const std::string& path, std::string_view pa
     return make_error(ErrorCode::PersistenceFailure, "flush failed",
                       "win32=" + std::to_string(werr));
   }
-  if (!MoveFileExA(tmp.c_str(), path.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return make_error(ErrorCode::PersistenceFailure, "atomic replace failed",
-                      "win32=" + std::to_string(GetLastError()));
+  // A reader, a virus scanner or an indexer may have the old file open for a
+  // moment.
+  for (int attempt = 0; !MoveFileExA(tmp.c_str(), path.c_str(),
+                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); ++attempt) {
+    const DWORD e = GetLastError();
+    if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) || attempt >= 100) {
+      DeleteFileA(tmp.c_str());
+      return make_error(ErrorCode::PersistenceFailure, "atomic replace failed", "win32=" + std::to_string(e));
+    }
+    Sleep(20);
   }
 #else
   {
@@ -110,8 +117,12 @@ Result<std::string> read_persistence_file(const std::string& path) {
   HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
-    return make_error(ErrorCode::NotFound, "persistence file not readable",
-                      "win32=" + std::to_string(GetLastError()));
+    // Only a file that does not exist is "not found": a caller may start afresh
+    // then, and must not do so over a file it could not open.
+    const DWORD e = GetLastError();
+    const bool absent = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+    return make_error(absent ? ErrorCode::NotFound : ErrorCode::PersistenceFailure,
+                      "persistence file not readable", "win32=" + std::to_string(e));
   }
   LARGE_INTEGER sz{};
   if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) {
@@ -128,7 +139,7 @@ Result<std::string> read_persistence_file(const std::string& path) {
   blob.resize(rd);
 #else
   std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) return make_error(ErrorCode::NotFound, "persistence file not readable");
+  if (!f) return make_error(errno == ENOENT ? ErrorCode::NotFound : ErrorCode::PersistenceFailure, "persistence file not readable");
   std::fseek(f, 0, SEEK_END);
   const long sz = std::ftell(f);
   if (sz <= 0) { std::fclose(f); return make_error(ErrorCode::Corruption, "unreadable size"); }

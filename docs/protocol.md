@@ -32,12 +32,14 @@ zero or oversized length rejects the frame deterministically.
 
 * `{"op":"ready"}` -> `{"op":"ready_ack","workers":N}`
 * `{"op":"submit",...spec...}` -> `{"op":"submit_ack","decision","reason","request_id",
-  "attempt","generation"}` (ids encoded as decimal strings to preserve 64-bit precision)
+  "attempt","generation"}` (ids encoded as decimal strings to preserve 64-bit precision). `deadline_ms` is the time left
+  until the deadline, -1 for none. A payload is at most 128 KiB.
 * `{"op":"dispatch","request_id":R,"explain":bool}` ->
   `{"op":"dispatch_ack","decision","worker","batch","reason","members":[...]}`
 * `{"op":"cancel","request_id":R}` -> `{"op":"cancel_ack","ok","reason"}`
 * `{"op":"stats"}` -> `{"op":"stats_ack",...aggregate counters...}`
-* `{"op":"shutdown"}`
+* `{"op":"shutdown"}` -> `{"op":"bye"}`; the coordinator then closes every
+  connection, joins its threads and exits
 
 ## Authority binding
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <sstream>
@@ -53,7 +54,7 @@ inline std::string dump_json(const Json& j) {
     case Json::Kind::Null: return "null";
     case Json::Kind::Bool: return j.b ? "true" : "false";
     case Json::Kind::Num: { std::ostringstream o; o.precision(20); o << j.num; return o.str(); }
-    case Json::Kind::Str: { std::string o = "\""; for (char c : j.str) { if (c == '"' || c == '\\') o.push_back('\\'); o.push_back(c); } o.push_back('"'); return o; }
+    case Json::Kind::Str: { std::string o = "\""; for (char c : j.str) { if (static_cast<unsigned char>(c) < 0x20) { static const char hex[] = "0123456789abcdef"; o += "\\u00"; o.push_back(hex[(c >> 4) & 15]); o.push_back(hex[c & 15]); continue; } if (c == '"' || c == '\\') o.push_back('\\'); o.push_back(c); } o.push_back('"'); return o; }
     case Json::Kind::Arr: { std::string o = "["; bool first = true; for (const auto& e : j.arr) { if (!first) o += ","; first = false; o += dump_json(e); } o += "]"; return o; }
     case Json::Kind::Obj: { std::string o = "{"; bool first = true; for (const auto& kv : j.obj) { if (!first) o += ","; first = false; o += "\"" + kv.first + "\":" + dump_json(kv.second); } o += "}"; return o; }
   }
@@ -74,7 +75,25 @@ inline Json parse_json(std::string_view s, bool& ok) {
     bool expect(std::string_view t) { for (char c : t) { if (i >= src.size() || src[i] != c) return fail(); ++i; } return true; }
     Json object() { ++i; Json j = Json::object(); skip(); if (i < src.size() && src[i] == '}') { ++i; return j; } while (i < src.size()) { skip(); if (i >= src.size() || src[i] != '"') { fail(); return Json::object(); } std::string k = Jstr(); skip(); if (i >= src.size() || src[i] != ':') { fail(); return Json::object(); } ++i; j.obj[std::move(k)] = value(); skip(); if (i < src.size() && src[i] == ',') { ++i; continue; } if (i < src.size() && src[i] == '}') { ++i; return j; } fail(); return Json::object(); } ok = false; return Json::object(); }
     Json array() { ++i; Json j = Json::array(); skip(); if (i < src.size() && src[i] == ']') { ++i; return j; } while (i < src.size()) { j.arr.push_back(value()); skip(); if (i < src.size() && src[i] == ',') { ++i; continue; } if (i < src.size() && src[i] == ']') { ++i; return j; } fail(); return j; } ok = false; return j; }
-    std::string Jstr() { ++i; std::string out; while (i < src.size() && src[i] != '"') { char c = src[i]; if (c == '\\') { ++i; if (i >= src.size()) { fail(); return out; } char e = src[i]; switch (e) { case 'n': out.push_back('\n'); break; case 't': out.push_back('\t'); break; case 'r': out.push_back('\r'); break; case 'b': out.push_back('\b'); break; case 'f': out.push_back('\f'); break; default: out.push_back(e); } } else { out.push_back(c); } ++i; } if (i >= src.size()) { fail(); return out; } ++i; return out; }
+    // Four hex digits at i; i then stands behind them.
+    std::uint32_t hex4() { std::uint32_t v = 0; for (int k = 0; k < 4; ++k) { const char c = i < src.size() ? src[i] : 'x'; if (!std::isxdigit(static_cast<unsigned char>(c))) { fail(); return 0; } v = v * 16 + static_cast<std::uint32_t>(c <= '9' ? c - '0' : (c | 32) - 'a' + 10); ++i; } return v; }
+    // The text of a \\u escape, i standing behind the u, as UTF-8. Characters
+    // beyond the first plane come as a pair of escapes.
+    void unicode(std::string& out) {
+      std::uint32_t c = hex4();
+      if (c >= 0xD800 && c < 0xDC00) {
+        if (i + 1 >= src.size() || src[i] != '\\' || src[i + 1] != 'u') { fail(); return; }
+        i += 2;
+        const std::uint32_t low = hex4();
+        if (low < 0xDC00 || low > 0xDFFF) { fail(); return; }
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+      } else if (c >= 0xDC00 && c < 0xE000) { fail(); return; }
+      if (c < 0x80) { out.push_back(static_cast<char>(c)); return; }
+      const int more = c < 0x800 ? 1 : (c < 0x10000 ? 2 : 3);
+      out.push_back(static_cast<char>((more == 1 ? 0xC0 : (more == 2 ? 0xE0 : 0xF0)) | (c >> (6 * more))));
+      for (int k = more - 1; k >= 0; --k) out.push_back(static_cast<char>(0x80 | ((c >> (6 * k)) & 0x3F)));
+    }
+    std::string Jstr() { ++i; std::string out; while (i < src.size() && src[i] != '"') { char c = src[i]; if (c == '\\') { ++i; if (i >= src.size()) { fail(); return out; } char e = src[i]; switch (e) { case 'n': out.push_back('\n'); break; case 't': out.push_back('\t'); break; case 'r': out.push_back('\r'); break; case 'b': out.push_back('\b'); break; case 'f': out.push_back('\f'); break; case 'u': ++i; unicode(out); if (!ok) return out; --i; break; default: out.push_back(e); } } else { out.push_back(c); } ++i; } if (i >= src.size()) { fail(); return out; } ++i; return out; }
     Json boolean() { if (src.compare(i, 4, "true") == 0) { i += 4; return Json::boolean(true); } if (src.compare(i, 5, "false") == 0) { i += 5; return Json::boolean(false); } fail(); return Json::boolean(false); }
     Json number() { std::size_t st = i; if (i < src.size() && src[i] == '-') ++i; while (i < src.size() && (std::isdigit(static_cast<unsigned char>(src[i])) || src[i] == '.' || src[i] == 'e' || src[i] == 'E' || src[i] == '+')) ++i; if (i == st) { fail(); return Json::number(0); } return Json::number(std::strtod(std::string(src.substr(st, i - st)).c_str(), nullptr)); }
   };

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <exception>
 
 namespace inference_scheduler {
 
@@ -54,7 +55,6 @@ bool LocalDriver::dispatch_one(std::size_t& bcount) {
     reqs.push_back(w);
   }
   if (reqs.empty()) return false;
-  auto results = ex_->run(reqs);
   // The capacity reported with a start is the capacity of the worker that ran
   // the batch, not of whichever worker happens to be listed first.
   int worker_units = 0;
@@ -73,6 +73,22 @@ bool LocalDriver::dispatch_one(std::size_t& bcount) {
     start.worker_snapshot.available_capacity_units = worker_units;
     start.worker_snapshot.total_capacity_units = worker_units;
     sched_.confirm_dispatch_start(start);
+  }
+  std::vector<WorkResult> results;
+  try {
+    results = ex_->run(reqs);
+  } catch (const std::exception& e) {
+    results.clear();
+    for (const auto& w : reqs) { WorkResult lost; lost.request_id = w.request_id; lost.attempt_id = w.attempt_id; lost.generation = w.generation; lost.status = CompletionStatus::Failed; lost.failure_class = FailureClass::RetryableWorker; lost.error_message = e.what(); results.push_back(lost); }
+  }
+  // A member the executor said nothing about failed; it does not keep its units.
+  for (const auto& w : reqs) {
+    bool reported = false;
+    for (const auto& res : results) reported = reported || res.request_id == w.request_id;
+    if (reported) continue;
+    WorkResult lost; lost.request_id = w.request_id; lost.attempt_id = w.attempt_id; lost.generation = w.generation;
+    lost.status = CompletionStatus::Failed; lost.failure_class = FailureClass::RetryableWorker; lost.error_message = "no result from the executor";
+    results.push_back(lost);
   }
   for (const auto& res : results) {
     CompletionReport comp;

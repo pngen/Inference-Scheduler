@@ -18,12 +18,16 @@ class FramedConnection {
   static bool init();
   static void shutdown();
   static bool listen(const std::string& host, int port);
-  static std::shared_ptr<FramedConnection> accept();
+  // Waits for a connection at most this long; null when none came.
+  static std::shared_ptr<FramedConnection> accept(int timeout_ms = 200);
   static std::shared_ptr<FramedConnection> connect(const std::string& host, int port);
 
   bool send(std::string_view payload);
   bool recv(std::string& payload);
   void close();
+  // Ends the connection for both sides. Unlike close() it may be called while
+  // another thread is sending or receiving, whose call then fails.
+  void interrupt();
   bool valid() const;
 
   explicit FramedConnection(int fd);

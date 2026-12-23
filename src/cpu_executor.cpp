@@ -1,5 +1,7 @@
 #include "inference_scheduler/executor.hpp"
 
+#include <chrono>
+
 namespace inference_scheduler {
 
 CpuExecutor::CpuExecutor(std::int64_t units_per_cost, std::int64_t max_units)
@@ -21,9 +23,12 @@ std::vector<WorkResult> CpuExecutor::run(const std::vector<WorkRequest>& batch) 
     if (work > max_units_) work = max_units_;
     if (work < 0) work = 0;
     // Bounded, deterministic scalar computation so the host sees real CPU work.
+    const auto begin = std::chrono::steady_clock::now();
     std::uint64_t acc = 0;
     for (std::int64_t i = 0; i < work; ++i) { acc += static_cast<std::uint64_t>(i & 0xFF); }
-    r.duration_us = static_cast<std::int64_t>(acc & 0xFFFF);
+    volatile std::uint64_t result = acc;  // the computation is not optimized away
+    (void)result;
+    r.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
     if (w.cancel_requested) {
       r.status = CompletionStatus::Cancelled;
       r.failure_class = FailureClass::Cancellation;

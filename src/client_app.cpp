@@ -44,7 +44,7 @@ int run_extended(const std::shared_ptr<FramedConnection>& conn, const std::strin
   { std::ofstream f(scratch + "/resume_id.txt"); f << S_id; }
   std::printf("PHASE_A_DONE resume_id=%llu\n", (unsigned long long)S_id); std::fflush(stdout);
   for (int i = 0; i < 600; ++i) { std::ifstream f(scratch + "/proceed.flag"); if (f.good()) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
-  for (int i = 0; i < 200; ++i) { Json r = Json::object(); r["op"] = Json::string("ready"); Json ack = send_wait(conn, r); if (ack.is_obj() && ack.getnum("workers", 0) >= 3.0) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  for (int i = 0; i < 200; ++i) { Json r = Json::object(); r["op"] = Json::string("ready"); Json ack = send_wait(conn, r); if (ack.is_obj() && ack.getnum("workers", 0) >= 2.0) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
   Json ri = Json::object(); ri["op"] = Json::string("request_info"); ri["request_id"] = id_json(S_id); Json riAck = send_wait(conn, ri);
   std::uint64_t S_attempt = riAck.is_obj() ? num_u64(riAck, "attempt", 0) : 0;
   std::uint64_t S_gen = riAck.is_obj() ? num_u64(riAck, "generation", 0) : 0;

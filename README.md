@@ -171,7 +171,8 @@ accounting, attempt history, and configuration/version metadata. Deserialization
 is fully bounded and rejects bad magic, bad version, count overflows, impossible
 enum values, truncation, corruption, and inconsistent state. External execution
 that cannot be proven alive is never invented as successful; ambiguous pre-crash
-in-flight work enters a defined recovery state.
+in-flight work enters a defined recovery state. Finished requests stay on record
+up to `max_terminal_requests` (100000); beyond it the oldest records go.
 
 ## Threading model
 

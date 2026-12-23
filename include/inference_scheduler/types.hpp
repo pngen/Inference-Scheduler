@@ -226,6 +226,7 @@ struct SchedulerConfig {
   bool persist_recovery = false;
   std::string state_path;  // used when persistence is enabled
   bool strict_deadline_rejection = true;  // reject infeasible rather than defer
+  int max_terminal_requests = 100000;     // finished requests kept on record
 };
 
 // ----------------------------------------------------------------------------

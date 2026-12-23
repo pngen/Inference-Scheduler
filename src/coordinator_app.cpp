@@ -1,12 +1,15 @@
 #include "protocol.hpp"
 #include "inference_scheduler/inference_scheduler.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -24,17 +27,18 @@ struct WorkerSlot {
   WorkerBootId boot;
   int units = 1;
   bool has_result = false;
-  bool gone = false;  // the worker's connection has ended
+  std::uint64_t batch = 0;  // the batch the dispatch in progress waits for
+  bool gone = false;        // the worker's connection has ended
   Json result;
 };
 
 struct Coordinator {
   Scheduler sched;
   std::mutex wm;
-  std::vector<std::shared_ptr<WorkerSlot>> workers;
-  std::map<WorkerId, std::shared_ptr<WorkerSlot>> by_worker;
+  std::map<WorkerId, std::shared_ptr<WorkerSlot>> by_worker;  // the connected workers
+  std::atomic<bool> stop{false};
   explicit Coordinator(SchedulerConfig cfg) : sched(std::move(cfg)) {}
-  int worker_count() { std::lock_guard<std::mutex> g(wm); return static_cast<int>(workers.size()); }
+  int worker_count() { std::lock_guard<std::mutex> g(wm); return static_cast<int>(by_worker.size()); }
   std::shared_ptr<WorkerSlot> find(WorkerId w) { std::lock_guard<std::mutex> g(wm); auto it = by_worker.find(w); return it == by_worker.end() ? nullptr : it->second; }
 };
 
@@ -109,18 +113,34 @@ void worker_thread(std::shared_ptr<WorkerSlot> slot) {
         }
       }
       ack["results"] = resarr;
-      { std::lock_guard<std::mutex> g(slot->mu); slot->result = ack; slot->has_result = true; }
+      // Only the answer for the batch in progress ends the wait for it.
+      { std::lock_guard<std::mutex> g(slot->mu); if (slot->batch != batch) continue; slot->result = ack; slot->has_result = true; }
       slot->cv.notify_all();
     } else if (op == "shutdown") { break; }
   }
   drop_worker(slot);
 }
 
+// A member the worker gave no usable result for would hold its units for good.
+// Its attempt has failed, so the request gets a new one while any is left.
+void fail_unreported(const DispatchOutcome& o, const std::shared_ptr<WorkerSlot>& slot, const std::map<RequestId, AttemptId>& sent) {
+  for (const auto& [rid, attempt] : sent) {
+    auto snap = g_ctx->sched.request_snapshot(rid);
+    if (!snap.ok() || snap.value().attempt_id != attempt || snap.value().worker_id != o.worker_id) continue;
+    if (snap.value().state != RequestState::Reserved && snap.value().state != RequestState::Running) continue;
+    CompletionReport c;
+    c.epoch = g_ctx->sched.epoch(); c.worker = slot->worker; c.boot_id = slot->boot; c.request_id = rid; c.attempt_id = attempt; c.generation = snap.value().generation;
+    c.status = CompletionStatus::Failed; c.failure_class = FailureClass::RetryableWorker; c.error_message = "no usable result from the worker";
+    g_ctx->sched.complete_attempt(c);
+  }
+}
+
 void handle_one(const Json& req, const std::shared_ptr<FramedConnection>& conn) {
   std::string op = req.getstr("op");
   if (op == "ready") { Json ack = Json::object(); ack["op"] = Json::string("ready_ack"); ack["workers"] = Json::number(static_cast<double>(g_ctx->worker_count())); send_json(conn, ack); }
   else if (op == "submit") {
-    RequestSpec spec = spec_from_json(req); auto ad = g_ctx->sched.submit(spec);
+    RequestSpec spec = spec_from_json(req);
+    auto ad = spec.payload.size() > k_max_payload ? Result<AdmissionOutput>::err(make_error(ErrorCode::InvalidArgument, "payload too large")) : g_ctx->sched.submit(spec);
     Json ack = Json::object(); ack["op"] = Json::string("submit_ack");
     if (ad.ok()) { ack["decision"] = Json::number(static_cast<int>(ad.value().decision)); ack["reason"] = Json::string(ad.value().reason_code); ack["request_id"] = id_json(ad.value().request_id.value()); ack["attempt"] = id_json(ad.value().attempt_id.value()); ack["generation"] = id_json(ad.value().generation.value()); }
     else { ack["decision"] = Json::number(static_cast<int>(AdmissionDecision::Reject)); ack["reason"] = Json::string(ad.error().message); ack["request_id"] = Json::number(0); }
@@ -135,13 +155,15 @@ void handle_one(const Json& req, const std::shared_ptr<FramedConnection>& conn) 
     auto slot = g_ctx->find(o.worker_id);
     if (!slot) { ack["decision"] = Json::number(static_cast<int>(DispatchDecision::NoEligibleWorker)); ack["reason"] = Json::string("worker_gone"); ack["members"] = Json::array(); send_json(conn, ack); return; }
     std::lock_guard<std::mutex> turn(slot->dispatch_mu);
-    { std::lock_guard<std::mutex> g(slot->mu); slot->has_result = false; }
+    { std::lock_guard<std::mutex> g(slot->mu); slot->has_result = false; slot->batch = o.batch_id.value(); }
+    std::map<RequestId, AttemptId> handed;
     Json runm = Json::object(); runm["op"] = Json::string("run"); runm["batch_id"] = id_json(o.batch_id.value()); Json members = Json::array();
     for (auto mid : o.batch_members) {
       auto snap = g_ctx->sched.request_snapshot(mid); auto spr = g_ctx->sched.request_spec(mid);
+      if (snap.ok()) handed[mid] = snap.value().attempt_id;
       Json mj = Json::object(); mj["req"] = id_json(mid.value()); mj["attempt"] = id_json(snap.ok() ? snap.value().attempt_id.value() : 0); mj["gen"] = id_json(snap.ok() ? snap.value().generation.value() : 0);
       mj["phase"] = Json::number(static_cast<int>(snap.ok() ? snap.value().phase : RequestPhase::Prefill)); mj["model"] = id_json(snap.ok() ? snap.value().model.value() : 0); mj["rev"] = id_json(snap.ok() ? snap.value().revision.value() : 0);
-      mj["adapter"] = id_json(0); mj["tin"] = Json::number(static_cast<double>(spr.ok() ? spr.value().tokens.input : 0)); mj["tout"] = Json::number(static_cast<double>(spr.ok() ? spr.value().tokens.output : 0));
+      mj["adapter"] = id_json(spr.ok() ? spr.value().adapter.value() : 0); mj["tin"] = Json::number(static_cast<double>(spr.ok() ? spr.value().tokens.input : 0)); mj["tout"] = Json::number(static_cast<double>(spr.ok() ? spr.value().tokens.output : 0));
       mj["cost"] = Json::number(spr.ok() ? spr.value().demand.cost_units : 1.0); mj["payload"] = Json::string(spr.ok() ? spr.value().payload : "");
       members.arr.push_back(mj);
     }
@@ -155,6 +177,7 @@ void handle_one(const Json& req, const std::shared_ptr<FramedConnection>& conn) 
       drop_worker(slot);
       ack["decision"] = Json::number(static_cast<int>(DispatchDecision::NoEligibleWorker)); ack["reason"] = Json::string("worker_gone"); ack["members"] = Json::array(); send_json(conn, ack); return;
     }
+    fail_unreported(o, slot, handed);
     ack["decision"] = Json::number(static_cast<int>(DispatchDecision::Dispatch)); ack["worker"] = id_json(o.worker_id.value()); ack["batch"] = id_json(o.batch_id.value()); ack["reason"] = Json::string("dispatched"); ack["members"] = done.get("results") ? done["results"] : Json::array(); ack["done"] = done;
     send_json(conn, ack);
   }
@@ -179,7 +202,8 @@ void handle_one(const Json& req, const std::shared_ptr<FramedConnection>& conn) 
     ack["reason"] = Json::string(co.ok() ? co.value().reason_code : "error");
     send_json(conn, ack);
   }
-  else if (op == "shutdown") { Json ack = Json::object(); ack["op"] = Json::string("bye"); send_json(conn, ack); }
+  else if (op == "shutdown") { Json ack = Json::object(); ack["op"] = Json::string("bye"); send_json(conn, ack); g_ctx->stop = true; }
+  else { Json ack = Json::object(); ack["op"] = Json::string("error"); ack["reason"] = Json::string("unknown op"); send_json(conn, ack); }
 }
 
 void client_loop(std::shared_ptr<FramedConnection> conn, Json first) {
@@ -191,6 +215,39 @@ void client_loop(std::shared_ptr<FramedConnection> conn, Json first) {
   }
 }
 
+// Serves one connection from its first message on, so that a peer which sends
+// nothing holds up nobody else.
+void serve(const std::shared_ptr<FramedConnection>& conn) {
+  Json first = recv_json(conn);
+  if (first.is_null()) return;
+  if (first.getstr("op") != "register") { client_loop(conn, first); return; }
+  auto slot = std::make_shared<WorkerSlot>();
+  slot->conn = conn; slot->worker = WorkerId(num_u64(first, "worker")); slot->boot = WorkerBootId(num_u64(first, "boot"));
+  slot->units = static_cast<int>(num_u64(first, "units", 1));
+  WorkerRegistration reg;
+  reg.worker = slot->worker; reg.node = NodeId(num_u64(first, "node")); reg.accelerator = AcceleratorId(num_u64(first, "accel")); reg.boot_id = slot->boot;
+  reg.state = WorkerState::Online; reg.capability.backend = first.getstr("backend", "cpu"); reg.capability.device_name = first.getstr("device", "cpu");
+  reg.capability.total_capacity_units = slot->units; reg.capability.available_capacity_units = slot->units;
+  if (const Json* models = first.get("models")) { for (const auto& mm : models->arr) { reg.capability.models.push_back(ModelIdentity(jsu64(mm))); } }
+  {
+    std::lock_guard<std::mutex> g(g_ctx->wm);
+    // What an earlier connection of this worker was handed will not be answered
+    // here, also when the boot identity is the same: the scheduler takes it back.
+    // Ending that connection also releases a dispatch that waits on it.
+    auto earlier = g_ctx->by_worker.find(slot->worker);
+    if (earlier != g_ctx->by_worker.end()) { g_ctx->sched.unregister_worker(slot->worker); earlier->second->conn->interrupt(); }
+    g_ctx->sched.register_worker(reg); g_ctx->by_worker[slot->worker] = slot;
+  }
+  std::printf("coordinator: registered worker %llu\n", (unsigned long long)slot->worker.value());
+  worker_thread(slot);
+}
+
+struct Peer {
+  std::shared_ptr<FramedConnection> conn;
+  std::shared_ptr<std::atomic<bool>> done;
+  std::thread thread;
+};
+
 int main(int argc, char** argv) {
   if (argc < 4) { std::printf("usage: coordinator <host> <port> <min_workers>\n"); return 2; }
   std::string host = argv[1]; int port = std::atoi(argv[2]); int min_workers = std::atoi(argv[3]);
@@ -201,27 +258,25 @@ int main(int argc, char** argv) {
   g_ctx = &ctx;
   if (!FramedConnection::listen(host, port)) { std::printf("coordinator: listen failed\n"); return 1; }
   std::printf("coordinator listening on %s:%d\n", host.c_str(), port);
-  while (true) {
-    auto conn = FramedConnection::accept();
-    if (!conn) continue;
-    Json first = recv_json(conn);
-    if (first.is_null()) continue;
-    if (first.getstr("op") == "register") {
-      auto slot = std::make_shared<WorkerSlot>();
-      slot->conn = conn; slot->worker = WorkerId(num_u64(first, "worker")); slot->boot = WorkerBootId(num_u64(first, "boot"));
-      slot->units = static_cast<int>(num_u64(first, "units", 1));
-      WorkerRegistration reg;
-      reg.worker = slot->worker; reg.node = NodeId(num_u64(first, "node")); reg.accelerator = AcceleratorId(num_u64(first, "accel")); reg.boot_id = slot->boot;
-      reg.state = WorkerState::Online; reg.capability.backend = first.getstr("backend", "cpu"); reg.capability.device_name = first.getstr("device", "cpu");
-      reg.capability.total_capacity_units = slot->units; reg.capability.available_capacity_units = slot->units;
-      if (const Json* models = first.get("models")) { for (const auto& mm : models->arr) { reg.capability.models.push_back(ModelIdentity(jsu64(mm))); } }
-      { std::lock_guard<std::mutex> g(g_ctx->wm); g_ctx->sched.register_worker(reg); g_ctx->workers.push_back(slot); g_ctx->by_worker[slot->worker] = slot; }
-      std::printf("coordinator: registered worker %llu\n", (unsigned long long)slot->worker.value());
-      std::thread(worker_thread, slot).detach();
-    } else {
-      std::thread([conn, first]() { client_loop(conn, first); }).detach();
+  std::vector<Peer> peers;
+  while (!ctx.stop) {
+    for (auto it = peers.begin(); it != peers.end();) {
+      if (*it->done) { it->thread.join(); it = peers.erase(it); } else { ++it; }
     }
+    auto conn = FramedConnection::accept();
+    if (!conn) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
+    Peer peer;
+    peer.conn = conn; peer.done = std::make_shared<std::atomic<bool>>(false);
+    try {
+      peer.thread = std::thread([conn, done = peer.done] {
+        try { serve(conn); } catch (const std::exception& e) { std::printf("coordinator: connection ended: %s\n", e.what()); }
+        *done = true;
+      });
+    } catch (const std::system_error&) { continue; }  // no thread to serve it: the connection closes
+    peers.push_back(std::move(peer));
   }
+  for (auto& p : peers) p.conn->interrupt();
+  for (auto& p : peers) p.thread.join();
   FramedConnection::shutdown();
   return 0;
 }

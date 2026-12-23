@@ -4,10 +4,16 @@
 #include "net.hpp"
 #include "inference_scheduler/executor.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 
 namespace inference_scheduler::net {
+
+// The longest payload a request may carry. A batch of 16 of them fits into one
+// frame even when every character has to be escaped.
+constexpr std::size_t k_max_payload = 128u * 1024u;
 
 inline bool send_json(const std::shared_ptr<FramedConnection>& c, const Json& j) {
   std::string s = dump_json(j);
@@ -52,7 +58,7 @@ inline Json spec_to_json(const RequestSpec& s) {
   j["tdec"] = Json::number(static_cast<double>(s.tokens.decoded));
   j["cost"] = Json::number(s.demand.cost_units);
   j["mem"] = Json::number(static_cast<double>(s.estimated_memory_bytes));
-  j["deadline_ms"] = Json::number(static_cast<double>(s.deadline.valid() ? s.deadline.remaining(ClockTime{}).count() : -1));
+  j["deadline_ms"] = Json::number(static_cast<double>(s.deadline.valid() ? s.deadline.remaining(std::chrono::steady_clock::now()).count() : -1));
   j["maxbatch"] = Json::number(static_cast<double>(s.max_batch_size));
   j["payload"] = Json::string(s.payload);
   return j;
@@ -75,6 +81,9 @@ inline RequestSpec spec_from_json(const Json& j) {
   s.estimated_memory_bytes = static_cast<std::int64_t>(j.getnum("mem", 0));
   s.max_batch_size = static_cast<int>(j.getnum("maxbatch", 0));
   s.payload = j.getstr("payload");
+  // The two clocks have nothing in common, so what is sent is the time left.
+  const double left = j.getnum("deadline_ms", -1);
+  if (left >= 0) s.deadline = Deadline::after(std::chrono::milliseconds(static_cast<std::int64_t>(std::min(left, 4e12))), std::chrono::steady_clock::now());
   return s;
 }
 

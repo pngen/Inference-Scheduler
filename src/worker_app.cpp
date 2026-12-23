@@ -1,5 +1,10 @@
 #include "protocol.hpp"
+#ifdef IS_WITH_CUDA
+#include "inference_scheduler/cuda_executor.hpp"
+#endif
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +22,17 @@ int main(int argc, char** argv) {
   std::uint64_t bid = std::strtoull(argv[4], nullptr, 10);
   int units = std::atoi(argv[5]);
   std::string backend = argv[6];
+
+  std::unique_ptr<Executor> executor;
+  if (backend == "cpu") executor = std::make_unique<CpuExecutor>();
+#ifdef IS_WITH_CUDA
+  if (backend == "cuda") {
+    auto cuda = std::make_unique<CudaExecutor>();
+    if (!cuda->init_ok()) { std::printf("worker %llu: cuda unavailable: %s\n", (unsigned long long)wid, cuda->init_error().c_str()); return 1; }
+    executor = std::move(cuda);
+  }
+#endif
+  if (!executor) { std::printf("worker %llu: backend '%s' is not available in this build\n", (unsigned long long)wid, backend.c_str()); return 2; }
 
   FramedConnection::init();
   auto conn = FramedConnection::connect(host, port);
@@ -56,14 +72,14 @@ int main(int argc, char** argv) {
           w.adapter = AdapterIdentity(num_u64(mj, "adapter"));
           w.tokens.input = static_cast<std::int64_t>(mj.getnum("tin", 0));
           w.tokens.output = static_cast<std::int64_t>(mj.getnum("tout", 0));
-          w.cost_units = static_cast<std::int64_t>(mj.getnum("cost", 1.0));
+          w.cost_units = static_cast<std::int64_t>(std::ceil(std::clamp(mj.getnum("cost", 1.0), 1.0, 2147483647.0)));
           w.payload = mj.getstr("payload");
           reqs.push_back(w);
         }
       }
       std::vector<WorkResult> results;
       // One-shot retry: a fail_once request fails the FIRST time it is seen.
-      bool have_false_success = false;
+      std::vector<WorkRequest> to_run;
       for (const auto& wr : reqs) {
         bool is_fail_once = wr.payload == "fail_once";
         if (is_fail_once && seen.count(wr.request_id.value()) == 0) {
@@ -74,14 +90,10 @@ int main(int argc, char** argv) {
           fr.work_units = wr.cost_units; fr.error_message = "one-shot retryable failure";
           results.push_back(fr);
         } else {
-          WorkResult r;
-          r.request_id = wr.request_id; r.attempt_id = wr.attempt_id; r.generation = wr.generation;
-          r.status = CompletionStatus::Succeeded; r.output_tokens_produced = wr.tokens.output; r.work_units = wr.cost_units;
-          r.duration_us = static_cast<std::int64_t>(wr.cost_units * 3);
-          results.push_back(r);
+          to_run.push_back(wr);
         }
       }
-      (void)have_false_success;
+      for (auto& r : executor->run(to_run)) results.push_back(std::move(r));
       Json done = Json::object();
       done["op"] = Json::string("completed");
       done["batch_id"] = id_json(num_u64(msg, "batch_id", 0));

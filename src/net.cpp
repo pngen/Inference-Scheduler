@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -76,12 +77,28 @@ FramedConnection::FramedConnection(int fd) : fd_(fd) {}
 FramedConnection::~FramedConnection() { close(); }
 bool FramedConnection::valid() const { return fd_ >= 0; }
 void FramedConnection::close() { if (fd_ >= 0) { close_fd(fd_); fd_ = -1; } }
+void FramedConnection::interrupt() {
+#ifdef _WIN32
+  if (fd_ < 0) return;
+  // On Windows shutdown() only fails later calls; one that is already blocked
+  // has to be cancelled.
+  ::shutdown(static_cast<SOCKET>(fd_), SD_BOTH);
+  ::CancelIoEx(reinterpret_cast<HANDLE>(static_cast<SOCKET>(fd_)), nullptr);
+#else
+  if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+#endif
+}
 
 bool FramedConnection::listen(const std::string& host, int port) {
   if (!init()) return false;
   int fd = static_cast<int>(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
   if (fd < 0) return false;
+#ifdef _WIN32
+  // SO_REUSEADDR on Windows lets a second coordinator take over the port.
+  { int only = 1; setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&only), sizeof(only)); }
+#else
   { int reuse = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse)); }
+#endif
   sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(static_cast<unsigned short>(port));
   if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { close_fd(fd); return false; }
   if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { close_fd(fd); return false; }
@@ -91,8 +108,19 @@ bool FramedConnection::listen(const std::string& host, int port) {
   return true;
 }
 
-std::shared_ptr<FramedConnection> FramedConnection::accept() {
+std::shared_ptr<FramedConnection> FramedConnection::accept(int timeout_ms) {
   if (g_listen == -1) return nullptr;
+  fd_set ready;
+  FD_ZERO(&ready);
+#ifdef _WIN32
+  FD_SET(static_cast<SOCKET>(g_listen), &ready);
+#else
+  FD_SET(g_listen, &ready);
+#endif
+  timeval wait{};
+  wait.tv_sec = timeout_ms / 1000;
+  wait.tv_usec = (timeout_ms % 1000) * 1000;
+  if (::select(g_listen + 1, &ready, nullptr, nullptr, &wait) <= 0) return nullptr;
   sockaddr_in c{};
   std::shared_ptr<FramedConnection> out;
 #ifdef _WIN32
